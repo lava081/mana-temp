@@ -141,7 +141,6 @@ def build_clash_yaml(lines):
         "  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT",
         "  - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT",
         f"  - DOMAIN,{ENTRY_HOST},DIRECT",
-        "  - DOMAIN,gist.githubusercontent.com,DIRECT",
         "  - GEOIP,CN,DIRECT",
         "  - MATCH,账号优选",
     ]

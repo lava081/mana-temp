@@ -410,8 +410,8 @@ def main():
     cands = enum_us_candidates(probe_key)
     print(f"ENUM_DONE total={len(cands)} need_bind={len(need_bind)}", flush=True)
 
-    # Collect slightly more than needed (up to +1 buffer) when budget allows so ranking picks best -> 2nd -> 3rd
-    want_count = len(need_bind) + (1 if len(need_bind) <= 2 else 0)
+    # Stop as soon as we have enough distinct clean residential candidates to fill all needing accounts
+    want_count = len(need_bind)
     ranked = screen_ranked_pool(probe_key, cands, used_ips, want_count=want_count, max_tests=55)
     if not ranked:
         print("ALL_DOWN no clean US residential found; standards not lowered")

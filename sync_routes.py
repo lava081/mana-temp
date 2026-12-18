@@ -20,6 +20,8 @@ BASE = "https://api.bringyour.com"
 GIST_ID = os.environ.get("GIST_ID", "").strip()
 GIST_TOKEN = os.environ.get("GIST_TOKEN", "").strip()
 GIST_FILENAME = os.environ.get("GIST_FILENAME", "routes.json").strip()
+CLASH_FILENAME = os.environ.get("CLASH_FILENAME", "clash.yaml").strip()
+ENTRY_HOST = os.environ.get("ENTRY_HOST", "mana.lava081.cloudns.club").strip()
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
 
 DC_KEYWORDS = (
@@ -68,7 +70,7 @@ def ur_api(urn_key, path, body=None, method="POST"):
     return {"_http": 0, "error": {"message": "network_error"}}
 
 
-def gist_get():
+def gist_get_all():
     req = urllib.request.Request(
         f"https://api.github.com/gists/{GIST_ID}",
         headers={
@@ -79,12 +81,80 @@ def gist_get():
     )
     with urllib.request.urlopen(req, timeout=20) as r:
         data = json.loads(r.read().decode())
-    return json.loads(data["files"][GIST_FILENAME]["content"])
+    files = data.get("files") or {}
+    routes = json.loads(files[GIST_FILENAME]["content"])
+    has_clash = CLASH_FILENAME in files
+    return routes, has_clash
+
+
+def build_clash_yaml(lines):
+    """Build FlClash/mihomo YAML subscription from active lines (no upstream tokens)."""
+    ordered = sorted(lines.items(), key=lambda kv: (0 if kv[0] == "us" else 1, kv[0]))
+    names = []
+    out = [
+        "# free-home-line auto-synced Clash / FlClash (mihomo) subscription",
+        f"# entry: {ENTRY_HOST}",
+        "mixed-port: 7890",
+        "allow-lan: false",
+        "mode: rule",
+        "log-level: info",
+        "ipv6: false",
+        "proxies:",
+    ]
+    for line_id, cfg in ordered:
+        if not (cfg.get("uuid") and cfg.get("path")):
+            continue
+        label = "美国家宽-一号机" if line_id == "us" else f"美国家宽-{line_id.upper()}"
+        names.append(label)
+        out += [
+            f'  - name: "{label}"',
+            "    type: vless",
+            f"    server: {ENTRY_HOST}",
+            "    port: 443",
+            f"    uuid: {cfg['uuid']}",
+            "    tls: true",
+            f"    servername: {ENTRY_HOST}",
+            "    network: ws",
+            "    ws-opts:",
+            f"      path: {cfg['path']}",
+            "      headers:",
+            f"        Host: {ENTRY_HOST}",
+            "    udp: false",
+        ]
+    out += [
+        "proxy-groups:",
+        "  - name: 账号优选",
+        "    type: fallback",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 300",
+        "    timeout: 6000",
+        "    lazy: true",
+        "    proxies:",
+    ] + [f'      - "{n}"' for n in names] + [
+        "      - REJECT",
+        "  - name: 全部家宽",
+        "    type: select",
+        "    proxies:",
+    ] + [f'      - "{n}"' for n in names] + [
+        "rules:",
+        "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+        "  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT",
+        "  - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT",
+        f"  - DOMAIN,{ENTRY_HOST},DIRECT",
+        "  - DOMAIN,gist.githubusercontent.com,DIRECT",
+        "  - GEOIP,CN,DIRECT",
+        "  - MATCH,账号优选",
+    ]
+    return "\n".join(out) + "\n"
 
 
 def gist_patch(routes_obj):
+    clash_yaml = build_clash_yaml(routes_obj.get("lines") or {})
     body = json.dumps({
-        "files": {GIST_FILENAME: {"content": json.dumps(routes_obj, indent=2)}}
+        "files": {
+            GIST_FILENAME: {"content": json.dumps(routes_obj, indent=2)},
+            CLASH_FILENAME: {"content": clash_yaml},
+        }
     }).encode()
     req = urllib.request.Request(
         f"https://api.github.com/gists/{GIST_ID}",
@@ -298,7 +368,7 @@ def main():
         print("SKIP missing secrets (need URN_KEY_1..N, GIST_ID, GIST_TOKEN)")
         return
 
-    routes = gist_get()
+    routes, has_clash = gist_get_all()
     lines = routes.setdefault("lines", {})
 
     used_ips = set()
@@ -323,6 +393,9 @@ def main():
         need_bind.append((idx, line_id, urn_key))
 
     if not need_bind:
+        if not has_clash and lines:
+            status = gist_patch(routes)
+            print(f"CLASH_YAML_CREATED http={status} total_lines={len(lines)}", flush=True)
         return
 
     # 2. Screen a shared ranked US residential pool for all accounts needing binding
@@ -369,7 +442,7 @@ def main():
             flush=True,
         )
 
-    if changed:
+    if changed or (not has_clash and lines):
         status = gist_patch(routes)
         print(f"GIST_UPDATED http={status} total_lines={len(lines)}", flush=True)
 

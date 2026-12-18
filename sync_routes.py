@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Stateless cloud route health check & automatic failover.
-Reads current active route from Secret Gist, verifies upstream health & purity,
-and on failure screens/binds a clean US residential exit and PATCHes Secret Gist
-while preserving existing uuid and path. Never logs tokens, hosts, or UUIDs."""
+"""Stateless multi-account cloud route health check & ranked US failover.
+Supports URN_KEY_1, URN_KEY_2, URN_KEY_3, ... (auto-discovered from env).
+- URN_KEY_1 -> line 'us'  (/ws-us)  : #1 best available US residential exit
+- URN_KEY_2 -> line 'us2' (/ws-us2) : #2 next-best distinct US residential exit
+- URN_KEY_3 -> line 'us3' (/ws-us3) : #3 third-best distinct US residential exit
+...and so on. Healthy active lines are kept untouched; only missing/dead/dirty
+lines are bound from a shared ranked residential pool with strict IP/provider
+deduplication. Never logs keys, tokens, hosts, or UUIDs."""
 import json
 import os
 import re
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 BASE = "https://api.bringyour.com"
-URN_KEY = os.environ.get("URN_KEY_1", "").strip()
 GIST_ID = os.environ.get("GIST_ID", "").strip()
 GIST_TOKEN = os.environ.get("GIST_TOKEN", "").strip()
 GIST_FILENAME = os.environ.get("GIST_FILENAME", "routes.json").strip()
-LINE_ID = os.environ.get("LINE_ID", "us").strip()
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
 
 DC_KEYWORDS = (
@@ -34,12 +36,25 @@ TARGET_CITIES = [
 ]
 
 
-def ur_api(path, body=None, method="POST"):
+def discover_accounts():
+    """Find all configured URN_KEY_1, URN_KEY_2, ... sorted by index."""
+    accts = []
+    for k, v in os.environ.items():
+        m = re.fullmatch(r"URN_KEY_(\d+)", k)
+        if m and v.strip():
+            idx = int(m.group(1))
+            line_id = "us" if idx == 1 else f"us{idx}"
+            accts.append((idx, line_id, v.strip()))
+    accts.sort(key=lambda x: x[0])
+    return accts
+
+
+def ur_api(urn_key, path, body=None, method="POST"):
     data = json.dumps(body).encode() if body is not None else None
     for attempt in range(3):
         req = urllib.request.Request(BASE + path, method=method)
         req.add_header("Content-Type", "application/json")
-        req.add_header("Authorization", "Bearer " + URN_KEY)
+        req.add_header("Authorization", "Bearer " + urn_key)
         try:
             with urllib.request.urlopen(req, data=data, timeout=25) as r:
                 return json.loads(r.read().decode())
@@ -64,8 +79,7 @@ def gist_get():
     )
     with urllib.request.urlopen(req, timeout=20) as r:
         data = json.loads(r.read().decode())
-    content = data["files"][GIST_FILENAME]["content"]
-    return json.loads(content)
+    return json.loads(data["files"][GIST_FILENAME]["content"])
 
 
 def gist_patch(routes_obj):
@@ -88,7 +102,6 @@ def gist_patch(routes_obj):
 
 
 def probe_ippure_https(ur_host, ur_port, retries=3):
-    """Probe active route via HTTPS subdomain proxy."""
     for i in range(retries):
         try:
             r = subprocess.run(
@@ -158,19 +171,19 @@ def is_clean_us_residential(ipd):
     return True
 
 
-def cleanup_proxies():
-    r = ur_api("/network/proxies", None, method="GET")
+def cleanup_proxies(urn_key):
+    r = ur_api(urn_key, "/network/proxies", None, method="GET")
     for p in (r.get("proxies") or r.get("clients") or []):
         cid = p.get("client_id")
         if cid:
-            ur_api("/network/remove-client", {"client_id": cid})
+            ur_api(urn_key, "/network/remove-client", {"client_id": cid})
             time.sleep(2)
 
 
-def find_and_bind_us(max_tests=45):
+def enum_us_candidates(urn_key):
     seen, cands = set(), []
     for city in TARGET_CITIES:
-        r = ur_api("/network/find-provider-locations", {"query": city})
+        r = ur_api(urn_key, "/network/find-provider-locations", {"query": city})
         locs = [
             l for l in r.get("locations", [])
             if l.get("location_type") == "city" and l.get("name") == city
@@ -179,7 +192,7 @@ def find_and_bind_us(max_tests=45):
         if not locs:
             continue
         loc = max(locs, key=lambda l: l.get("provider_count") or 0)
-        r2 = ur_api("/network/find-providers2", {
+        r2 = ur_api(urn_key, "/network/find-providers2", {
             "specs": [{"location_id": loc["location_id"]}],
             "count": 20, "rank_mode": "quality",
         })
@@ -188,22 +201,29 @@ def find_and_bind_us(max_tests=45):
             if cid not in seen:
                 seen.add(cid)
                 cands.append(p)
-
-    # Prefer Tier 3+ / residential bandwidth range first (skip high-bps VPS cluster at top)
+    # Tier 3+ / lower-bps residential peers first
     cands.sort(key=lambda p: (
         0 if (p.get("tier", 1) >= 3) else 1,
         p.get("estimated_bytes_per_second") or 0,
     ))
-    print(f"ENUM_DONE total={len(cands)}", flush=True)
+    return cands
 
-    cleanup_proxies()
+
+def screen_ranked_pool(probe_key, cands, used_ips, want_count, max_tests=55):
+    """Screen candidates using probe_key (one of the needing-bind accounts),
+    collect up to want_count distinct clean US residential peers, and rank them
+    from cleanest (#1) to next-cleanest (#2, #3, ...)."""
+    cleanup_proxies(probe_key)
+    found = []
+    seen_ips = set(used_ips)
     tested = 0
+
     for p in cands:
-        if tested >= max_tests:
+        if tested >= max_tests or len(found) >= want_count:
             break
         tested += 1
         time.sleep(13)
-        r = ur_api("/network/auth-client", {
+        r = ur_api(probe_key, "/network/auth-client", {
             "proxy_config": {"initial_device_state": {"location": {
                 "connect_location_id": {"client_id": p["client_id"]}
             }}}
@@ -214,62 +234,144 @@ def find_and_bind_us(max_tests=45):
         pcr = r["proxy_config_result"]
         time.sleep(2)
         ipd = probe_ippure_http(pcr["proxy_host"], pcr["http_proxy_port"], pcr["auth_token"])
-        if not is_clean_us_residential(ipd):
-            ur_api("/network/remove-client", {"client_id": cid})
+        if not is_clean_us_residential(ipd) or ipd["ip"] in seen_ips:
+            ur_api(probe_key, "/network/remove-client", {"client_id": cid})
             continue
-        # Confirm stability (2 more reads) + ip-api + Scamalytics
         ip1 = ipd["ip"]
         ipd2 = probe_ippure_http(pcr["proxy_host"], pcr["http_proxy_port"], pcr["auth_token"])
         if not ipd2 or ipd2.get("ip") != ip1:
-            ur_api("/network/remove-client", {"client_id": cid})
+            ur_api(probe_key, "/network/remove-client", {"client_id": cid})
             continue
         info = ip_api(ip1)
         if info.get("countryCode") != "US" or info.get("hosting") or info.get("proxy"):
-            ur_api("/network/remove-client", {"client_id": cid})
+            ur_api(probe_key, "/network/remove-client", {"client_id": cid})
             continue
         scam = scamalytics_score(ip1)
+        ur_api(probe_key, "/network/remove-client", {"client_id": cid})
         if scam is not None and scam > 20:
-            ur_api("/network/remove-client", {"client_id": cid})
             continue
-        # Keep this bound proxy!
-        return {
-            "ur_host": f"{pcr['auth_token'].lower()}.{pcr['proxy_host']}",
-            "ur_port": int(pcr["https_proxy_port"]),
-            "fraud_score": ipd.get("fraudScore"),
-            "scam": scam,
+
+        seen_ips.add(ip1)
+        found.append({
+            "provider_client_id": p["client_id"],
+            "ip": ip1,
+            "fraud_score": ipd.get("fraudScore", 99),
+            "scam": scam if scam is not None else 99,
+            "est_bps": p.get("estimated_bytes_per_second") or 0,
             "city": ipd.get("city"),
-        }
-    return None
+        })
+        print(f"CAND_PASS count={len(found)}/{want_count} city={ipd.get('city')} ippure={ipd.get('fraudScore')} scam={scam}", flush=True)
+
+    # Rank: lowest IPPure fraud_score -> lowest Scamalytics -> highest est_bps
+    found.sort(key=lambda x: (x["fraud_score"], x["scam"], -x["est_bps"]))
+    return found
+
+
+def bind_provider(urn_key, provider_client_id):
+    cleanup_proxies(urn_key)
+    time.sleep(13)
+    r = ur_api(urn_key, "/network/auth-client", {
+        "proxy_config": {"initial_device_state": {"location": {
+            "connect_location_id": {"client_id": provider_client_id}
+        }}}
+    })
+    cid = r.get("client_id")
+    if not cid or r.get("error"):
+        return None
+    pcr = r["proxy_config_result"]
+    time.sleep(2)
+    ipd = probe_ippure_http(pcr["proxy_host"], pcr["http_proxy_port"], pcr["auth_token"])
+    if not is_clean_us_residential(ipd):
+        ur_api(urn_key, "/network/remove-client", {"client_id": cid})
+        return None
+    return {
+        "ur_host": f"{pcr['auth_token'].lower()}.{pcr['proxy_host']}",
+        "ur_port": int(pcr["https_proxy_port"]),
+        "fraud_score": ipd.get("fraudScore"),
+        "city": ipd.get("city"),
+    }
 
 
 def main():
-    if not (URN_KEY and GIST_ID and GIST_TOKEN):
-        print("SKIP missing required secrets (URN_KEY_1 / GIST_ID / GIST_TOKEN)")
+    accts = discover_accounts()
+    if not accts or not (GIST_ID and GIST_TOKEN):
+        print("SKIP missing secrets (need URN_KEY_1..N, GIST_ID, GIST_TOKEN)")
         return
 
     routes = gist_get()
-    line = (routes.get("lines") or {}).get(LINE_ID)
-    if not line:
-        print(f"SKIP line '{LINE_ID}' not found in Gist")
+    lines = routes.setdefault("lines", {})
+
+    used_ips = set()
+    need_bind = []
+
+    # 1. Check all configured accounts in order (1, 2, 3, ...)
+    for idx, line_id, urn_key in accts:
+        line = lines.get(line_id)
+        if line and line.get("ur_host") and line.get("ur_port"):
+            ipd = probe_ippure_https(line["ur_host"], line["ur_port"], retries=3)
+            if is_clean_us_residential(ipd) and ipd["ip"] not in used_ips:
+                used_ips.add(ipd["ip"])
+                print(f"HEALTHY acct={idx} line={line_id} cc=US residential=True ippure={ipd.get('fraudScore')} city={ipd.get('city')}", flush=True)
+                continue
+            reason = "unreachable" if not ipd else (
+                "duplicate_ip" if ipd.get("ip") in used_ips
+                else f"dirty(cc={ipd.get('countryCode')},res={ipd.get('isResidential')},score={ipd.get('fraudScore')})"
+            )
+            print(f"NEED_FAILOVER acct={idx} line={line_id} reason={reason}", flush=True)
+        else:
+            print(f"NEED_INIT acct={idx} line={line_id}", flush=True)
+        need_bind.append((idx, line_id, urn_key))
+
+    if not need_bind:
         return
 
-    ipd = probe_ippure_https(line["ur_host"], line["ur_port"], retries=3)
-    if is_clean_us_residential(ipd):
-        print(f"HEALTHY line={LINE_ID} cc=US residential=True ippure={ipd.get('fraudScore')} city={ipd.get('city')}")
+    # 2. Screen a shared ranked US residential pool for all accounts needing binding
+    probe_key = need_bind[0][2]
+    cands = enum_us_candidates(probe_key)
+    print(f"ENUM_DONE total={len(cands)} need_bind={len(need_bind)}", flush=True)
+
+    # Collect slightly more than needed (up to +1 buffer) when budget allows so ranking picks best -> 2nd -> 3rd
+    want_count = len(need_bind) + (1 if len(need_bind) <= 2 else 0)
+    ranked = screen_ranked_pool(probe_key, cands, used_ips, want_count=want_count, max_tests=55)
+    if not ranked:
+        print("ALL_DOWN no clean US residential found; standards not lowered")
         return
 
-    reason = "unreachable" if not ipd else f"dirty(cc={ipd.get('countryCode')},res={ipd.get('isResidential')},score={ipd.get('fraudScore')})"
-    print(f"FAILOVER_START line={LINE_ID} reason={reason}", flush=True)
+    # 3. Assign ranked candidates in order: acct 1 gets best, acct 2 gets 2nd best, acct 3 gets 3rd best...
+    changed = False
+    pool_idx = 0
+    for idx, line_id, urn_key in need_bind:
+        bound = None
+        chosen_meta = None
+        while pool_idx < len(ranked):
+            cand = ranked[pool_idx]
+            pool_idx += 1
+            b = bind_provider(urn_key, cand["provider_client_id"])
+            if b:
+                bound = b
+                chosen_meta = cand
+                break
+        if not bound:
+            print(f"BIND_FAILED acct={idx} line={line_id} pool_exhausted")
+            continue
 
-    bound = find_and_bind_us(max_tests=45)
-    if not bound:
-        print(f"ALL_DOWN line={LINE_ID} no clean US residential found; standards not lowered")
-        return
+        existing = lines.get(line_id) or {}
+        lines[line_id] = {
+            "uuid": existing.get("uuid") or str(uuid.uuid4()),
+            "path": existing.get("path") or f"/ws-{line_id}",
+            "ur_host": bound["ur_host"],
+            "ur_port": bound["ur_port"],
+        }
+        changed = True
+        print(
+            f"BOUND_OK acct={idx} line={line_id} rank={pool_idx} "
+            f"city={bound['city']} ippure={bound['fraud_score']} scam={chosen_meta['scam']}",
+            flush=True,
+        )
 
-    line["ur_host"] = bound["ur_host"]
-    line["ur_port"] = bound["ur_port"]
-    status = gist_patch(routes)
-    print(f"FAILOVER_OK line={LINE_ID} city={bound['city']} ippure={bound['fraud_score']} scam={bound['scam']} gist_http={status}")
+    if changed:
+        status = gist_patch(routes)
+        print(f"GIST_UPDATED http={status} total_lines={len(lines)}", flush=True)
 
 
 if __name__ == "__main__":

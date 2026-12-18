@@ -12,7 +12,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,8 +21,11 @@ jobs:
       - name: Run route health sync
         env:
           URN_KEY_1: ${{ secrets.URN_KEY_1 }}
+          URN_KEY_2: ${{ secrets.URN_KEY_2 }}
+          URN_KEY_3: ${{ secrets.URN_KEY_3 }}
+          URN_KEY_4: ${{ secrets.URN_KEY_4 }}
+          URN_KEY_5: ${{ secrets.URN_KEY_5 }}
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_FILENAME: routes.json
-          LINE_ID: us
         run: python3 sync_routes.py

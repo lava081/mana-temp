@@ -24,5 +24,6 @@ jobs:
           URN_KEY_5: ${{ secrets.URN_KEY_5 }}
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          AIRPORT_SUB_URL: ${{ secrets.AIRPORT_SUB_URL }}
           GIST_FILENAME: routes.json
         run: python3 sync_routes.py

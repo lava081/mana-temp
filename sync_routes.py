@@ -22,7 +22,15 @@ GIST_TOKEN = os.environ.get("GIST_TOKEN", "").strip()
 GIST_FILENAME = os.environ.get("GIST_FILENAME", "routes.json").strip()
 CLASH_FILENAME = os.environ.get("CLASH_FILENAME", "clash.yaml").strip()
 ENTRY_HOST = os.environ.get("ENTRY_HOST", "mana.lava081.cloudns.club").strip()
+AIRPORT_SUB_URL = os.environ.get("AIRPORT_SUB_URL", "").strip()
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
+
+ACCOUNT_PINNED_KEYWORDS = (
+    "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+    "claude.ai", "anthropic.com", "gemini.google.com", "aistudio.google.com",
+    "x.com", "twitter.com", "twimg.com", "github.com", "githubusercontent.com",
+    "stripe.com", "paypal.com", "ippure.com",
+)
 
 DC_KEYWORDS = (
     "amazon", "google", "microsoft", "azure", "digitalocean", "ovh", "hetzner",
@@ -88,7 +96,11 @@ def gist_get_all():
 
 
 def build_clash_yaml(lines):
-    """Build FlClash/mihomo YAML subscription from active lines (no upstream tokens)."""
+    """Build FlClash/mihomo YAML subscription from active lines (no upstream tokens).
+    When AIRPORT_SUB_URL is set, splits traffic cleanly:
+      - AI / X / GitHub / payment / risk-control -> 账号优选 (residential only, fail-closed REJECT)
+      - General overseas & MATCH -> 日常高速 (airport proxy-provider url-test)
+    """
     ordered = sorted(lines.items(), key=lambda kv: (0 if kv[0] == "us" else 1, kv[0]))
     names = []
     out = [
@@ -99,8 +111,21 @@ def build_clash_yaml(lines):
         "mode: rule",
         "log-level: info",
         "ipv6: false",
-        "proxies:",
     ]
+    if AIRPORT_SUB_URL:
+        out += [
+            "proxy-providers:",
+            "  机场高速:",
+            "    type: http",
+            f'    url: "{AIRPORT_SUB_URL}"',
+            "    path: ./providers/airport.yaml",
+            "    interval: 3600",
+            "    health-check:",
+            "      enable: true",
+            "      url: https://www.gstatic.com/generate_204",
+            "      interval: 300",
+        ]
+    out += ["proxies:"]
     for line_id, cfg in ordered:
         if not (cfg.get("uuid") and cfg.get("path")):
             continue
@@ -132,26 +157,49 @@ def build_clash_yaml(lines):
         "    proxies:",
     ] + [f'      - "{n}"' for n in names] + [
         "      - REJECT",
+    ]
+    if AIRPORT_SUB_URL:
+        out += [
+            "  - name: 日常高速",
+            "    type: url-test",
+            "    url: https://www.gstatic.com/generate_204",
+            "    interval: 300",
+            "    tolerance: 80",
+            "    lazy: true",
+            "    use:",
+            "      - 机场高速",
+        ]
+    out += [
         "  - name: 全部家宽",
         "    type: select",
         "    proxies:",
     ] + [f'      - "{n}"' for n in names]
+
     rules_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules_base.txt")
     if os.path.exists(rules_file):
-        base_rules = [ln.strip() for ln in open(rules_file, encoding="utf-8")
-                      if ln.strip() and not ln.strip().startswith("#")]
+        raw_rules = [ln.strip() for ln in open(rules_file, encoding="utf-8")
+                     if ln.strip() and not ln.strip().startswith("#")]
     else:
-        base_rules = [
+        raw_rules = [
             "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
             "AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT",
             "AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT",
             "GEOIP,CN,DIRECT",
             "MATCH,账号优选",
         ]
+
+    adapted_rules = []
+    for r in raw_rules:
+        if AIRPORT_SUB_URL and r.endswith(",账号优选"):
+            low = r.lower()
+            if not any(kw in low for kw in ACCOUNT_PINNED_KEYWORDS):
+                r = r[:-len(",账号优选")] + ",日常高速"
+        adapted_rules.append(r)
+
     out += [
         "rules:",
         f"  - DOMAIN,{ENTRY_HOST},DIRECT",
-    ] + [f"  - {r}" for r in base_rules]
+    ] + [f"  - {r}" for r in adapted_rules]
     return "\n".join(out) + "\n"
 
 

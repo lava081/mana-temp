@@ -55,6 +55,8 @@
 // success at 4-6s) stays above the rate gate, so a wave does not
 // restart the fleet; only a sustained near-dead dial path does.
 // SELFHEAL_DEGRADE=0 restores the pre-revision watchdog exactly.
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
@@ -284,9 +286,18 @@ function fetchConfig(url, redirectsLeft) {
 }
 fetchConfig();
 
+const INDEX_HTML = (() => {
+  try {
+    return fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+  } catch {
+    return '<!doctype html><title>lava081</title><h1>你好喵，这里是 lava081 的静态测试页！</h1>';
+  }
+})();
+
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-12 degrade+token+probe -->');
+  if (req.method === 'HEAD') return res.end();
+  res.end(INDEX_HTML);
 });
 
 const wss = new WebSocketServer({ noServer: true });

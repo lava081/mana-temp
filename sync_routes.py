@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 
 BASE = "https://api.bringyour.com"
-GIST_ID = os.environ.get("GIST_ID", "").strip()
+GIST_ID = os.environ.get("GIST_ID", "").strip().rstrip("/").split("/")[-1]
 GIST_TOKEN = os.environ.get("GIST_TOKEN", "").strip()
 GIST_FILENAME = os.environ.get("GIST_FILENAME", "routes.json").strip()
 CLASH_FILENAME = os.environ.get("CLASH_FILENAME", "clash.yaml").strip()
@@ -83,8 +83,8 @@ def gist_get_all():
         data = json.loads(r.read().decode())
     files = data.get("files") or {}
     routes = json.loads(files[GIST_FILENAME]["content"])
-    has_clash = CLASH_FILENAME in files
-    return routes, has_clash
+    existing_clash = (files.get(CLASH_FILENAME) or {}).get("content", "")
+    return routes, existing_clash
 
 
 def build_clash_yaml(lines):
@@ -135,15 +135,23 @@ def build_clash_yaml(lines):
         "  - name: 全部家宽",
         "    type: select",
         "    proxies:",
-    ] + [f'      - "{n}"' for n in names] + [
+    ] + [f'      - "{n}"' for n in names]
+    rules_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules_base.txt")
+    if os.path.exists(rules_file):
+        base_rules = [ln.strip() for ln in open(rules_file, encoding="utf-8")
+                      if ln.strip() and not ln.strip().startswith("#")]
+    else:
+        base_rules = [
+            "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+            "AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT",
+            "AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT",
+            "GEOIP,CN,DIRECT",
+            "MATCH,账号优选",
+        ]
+    out += [
         "rules:",
-        "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
-        "  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT",
-        "  - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT",
         f"  - DOMAIN,{ENTRY_HOST},DIRECT",
-        "  - GEOIP,CN,DIRECT",
-        "  - MATCH,账号优选",
-    ]
+    ] + [f"  - {r}" for r in base_rules]
     return "\n".join(out) + "\n"
 
 
@@ -270,10 +278,10 @@ def enum_us_candidates(urn_key):
             if cid not in seen:
                 seen.add(cid)
                 cands.append(p)
-    # Tier 3+ / lower-bps residential peers first
+    # Tier 3+ highest-bandwidth residential peers first (skip Tier 1 VPSs & 0-bps dead peers)
     cands.sort(key=lambda p: (
         0 if (p.get("tier", 1) >= 3) else 1,
-        p.get("estimated_bytes_per_second") or 0,
+        -(p.get("estimated_bytes_per_second") or 0),
     ))
     return cands
 
@@ -367,7 +375,7 @@ def main():
         print("SKIP missing secrets (need URN_KEY_1..N, GIST_ID, GIST_TOKEN)")
         return
 
-    routes, has_clash = gist_get_all()
+    routes, existing_clash = gist_get_all()
     lines = routes.setdefault("lines", {})
 
     used_ips = set()
@@ -392,9 +400,9 @@ def main():
         need_bind.append((idx, line_id, urn_key))
 
     if not need_bind:
-        if not has_clash and lines:
+        if lines and existing_clash != build_clash_yaml(lines):
             status = gist_patch(routes)
-            print(f"CLASH_YAML_CREATED http={status} total_lines={len(lines)}", flush=True)
+            print(f"CLASH_YAML_SYNCED http={status} total_lines={len(lines)}", flush=True)
         return
 
     # 2. Screen a shared ranked US residential pool for all accounts needing binding
@@ -407,6 +415,9 @@ def main():
     ranked = screen_ranked_pool(probe_key, cands, used_ips, want_count=want_count, max_tests=55)
     if not ranked:
         print("ALL_DOWN no clean US residential found; standards not lowered")
+        if lines and existing_clash != build_clash_yaml(lines):
+            status = gist_patch(routes)
+            print(f"CLASH_YAML_SYNCED http={status} total_lines={len(lines)}", flush=True)
         return
 
     # 3. Assign ranked candidates in order: acct 1 gets best, acct 2 gets 2nd best, acct 3 gets 3rd best...
@@ -441,7 +452,7 @@ def main():
             flush=True,
         )
 
-    if changed or (not has_clash and lines):
+    if changed or (lines and existing_clash != build_clash_yaml(lines)):
         status = gist_patch(routes)
         print(f"GIST_UPDATED http={status} total_lines={len(lines)}", flush=True)
 
